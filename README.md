@@ -7,6 +7,10 @@
 - **无需重型 GUI 依赖**：纯 Python 标准库 Tkinter（仅需 matplotlib / numpy / Pillow）
 - **单文件 EXE**：PyInstaller 打包，约 97MB，无终端窗口，开箱即用
 
+![界面标注截图](docs/screenshot-annotated.png)
+
+> 界面标注：① 区域定义　② 涂敷参数　③ 填充策略　④ Z 轴高度　⑤ 画布（图像+区域+路径+标定）　⑥ 统计信息栏　⑦ 工具栏　⑧ 程序预览
+
 ---
 
 ## 功能特性

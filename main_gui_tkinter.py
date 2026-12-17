@@ -24,6 +24,7 @@ import sys
 import math
 import os
 import csv
+import time
 from dataclasses import dataclass, field
 from typing import List, Tuple, Optional
 from enum import Enum
@@ -577,98 +578,134 @@ class CoatingPathGenerator:
         self._add_coating(target.x, target.y, "绕行-到达")
 
 
-# ==================== 汇川程序生成器 ====================
+# ==================== 汇川机器人程序生成器 ====================
 
 class InovanceProgramGenerator:
+    """汇川 IR 机器人程序生成器 (VRC V4R24 / 语言版本 S4.24)
+
+    输出格式参照现场机器人工程 (Rob_1293_Pick):
+      - ProgramInfo 程序头 (Version / VRC / Time / RobotName)
+      - LP[n] 局部点位定义:  x,y,z,Rx,Ry,Rz; 配置; 附加; Name = LP_xxx;
+      - Func func1() ... EndFunc;  由主程序 main.pro 按 ri_SubNumber 调用
+      - 指令: Movl/Movj 点位,V[速度],Z[过渡]/Fine,Tool[0],Wobj[0];
+              Set 信号,ON/OFF;   Delay T[秒];   ro_Busy / ro_SubDoneNumber 握手
+    """
+
+    # ---- 现场参数（按实际机器人修改） ----
+    SUBPROGRAM_NUM = 80            # 子程序号，对应 PLC RobotFB 下发的 SubNum
+    SUBPROGRAM_FILE = "Sub80_Coating.pro"
+    ROBOT_NAME = "IR-R11-90S5-A1D_01740707"   # 机器人型号_序列号（示教器自动写入）
+    VALVE_SIGNAL = "GlueValve_WP"  # 胶阀输出信号占位名，替换为现场实际信号
+    TOOL = "Tool[0]"
+    WOBJ = "Wobj[0]"
+    SPEED_FAST = "V[100]"          # 安全高度空移速度
+    SPEED_SLOW = "V[50]"           # 接近/抬升速度
+    LP_START = 100                 # LP 点位起始编号（避开工程已有 0~99）
+    POSE_RX = 180.0                # 姿态占位 (度)，需按实际工具姿态修正
+    POSE_RY = 0.0
+    POSE_RZ = 0.0
+    CFG = "-1, -1, -1, 0"
+    ZEROS6 = "0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000"
+
     def __init__(self, params: CoatingParams):
         self.p = params
 
+    @staticmethod
+    def _fmt_speed(v: float) -> str:
+        return f"V[{v:g}]"
+
     def generate(self, path: List[PathPoint]) -> str:
+        now = time.strftime("%Y/%m/%d %H:%M:%S")
+        p = self.p
+
+        # 收集需要点位定义的动作（move/approach/coating/retract）
+        points = []  # (lp_index, lp_name, x, y, z)
+        for i, pt in enumerate([q for q in path if q.action in ("move", "approach", "coating", "retract")]):
+            points.append((self.LP_START + i, f"LP_Coat_{i + 1:03d}", pt.x, pt.y, pt.z))
+
         lines = []
-        lines.append(";========================================")
-        lines.append("; 硅脂涂敷程序 - 自动生成 (任意区域版)")
-        lines.append("; By 王瑞祥")
-        lines.append(f"; 路径模式: {self.p.path_pattern.value}")
-        lines.append(f"; 避让策略: {self.p.avoid_strategy.value}")
-        lines.append(f"; 涂敷速度: {self.p.coating_speed} mm/s")
-        lines.append(f"; 条带宽度: {self.p.bead_width} mm")
-        lines.append(f"; 条带间距: {self.p.spacing} mm")
-        lines.append(";========================================")
+        lines.append("ProgramInfo")
+        lines.append('    Version = "S4.24"')
+        lines.append('    VRC = "V4R24"')
+        lines.append(f'    Time = "{now}"')
+        lines.append(f'    RobotName = "{self.ROBOT_NAME}"')
+        lines.append("EndProgramInfo")
+        lines.append("#========================================")
+        lines.append("# 硅脂涂敷程序 - 自动生成 (CoatingPathGenerator Tkinter v2.0)")
+        lines.append("# By 王瑞祥")
+        lines.append(f"# 路径模式: {p.path_pattern.value} | 避让策略: {p.avoid_strategy.value} | 填充角度: {p.fill_angle:g}°")
+        lines.append(f"# 条宽: {p.bead_width:g} mm | 间距: {p.spacing:g} mm | 涂敷速度: {p.coating_speed:g} mm/s")
+        lines.append(f"# 涂敷高度: {p.z_coating:g} mm | 接近高度: {p.z_approach:g} mm | 安全高度: {p.z_safe:g} mm")
+        if points:
+            lines.append(f"# 涂敷点位: {len(points)} 个 (LP[{points[0][0]}] ~ LP[{points[-1][0]}])")
+        lines.append(f"# 子程序号: {self.SUBPROGRAM_NUM} (与 PLC RobotFB 下发的 SubNum 对应)")
+        lines.append(f"# 使用方法: 另存为 {self.SUBPROGRAM_FILE}, 拷入机器人工程, 在 main.pro 中:")
+        lines.append(f'#   Include "{self.SUBPROGRAM_FILE}";')
+        lines.append(f"#   If ri_SubNumber == {self.SUBPROGRAM_NUM}")
+        lines.append(f"#       If ri_SubStart==ON")
+        lines.append(f"#           {self._sub_name()}.func1( );")
+        lines.append("# 注意:")
+        lines.append(f"#   1. 胶阀信号 {self.VALVE_SIGNAL} 为占位名, 请替换为现场实际输出信号")
+        lines.append(f"#   2. 点位姿态 (Rx,Ry,Rz) = {self.POSE_RX:g},{self.POSE_RY:g},{self.POSE_RZ:g} 为占位值, 需按实际工具姿态修正")
+        lines.append("#   3. 首次运行请低速空跑确认安全后再实际涂胶")
+        lines.append("#========================================")
+
+        # ---- LP 点位定义 ----
+        for idx, name, x, y, z in points:
+            lines.append(
+                f"LP[{idx}] = {x:.6f}, {y:.6f}, {z:.6f}, "
+                f"{self.POSE_RX:.6f}, {self.POSE_RY:.6f}, {self.POSE_RZ:.6f}; "
+                f"{self.CFG};{self.ZEROS6};Name = {name};"
+            )
+
+        # ---- 子程序 ----
+        lines.append("Func func1()")
+        lines.append("    #发送Busy信号")
+        lines.append("    Set ro_Busy,ON;")
+        lines.append("    #关闭胶阀")
+        lines.append(f"    Set {self.VALVE_SIGNAL},OFF;")
         lines.append("")
-        lines.append(";---------- 变量定义 ----------")
-        lines.append(f"VLD v_coating_speed = {self.p.coating_speed}")
-        lines.append(f"VLD v_safe_height = {self.p.z_safe}")
-        lines.append(f"VLD v_approach_height = {self.p.z_approach}")
-        lines.append(f"VLD v_coating_height = {self.p.z_coating}")
-        lines.append(f"VLD v_pre_dwell = {self.p.pre_dwell}")
-        lines.append(f"VLD v_post_dwell = {self.p.post_dwell}")
-        lines.append("")
-        lines.append(";---------- 坐标系设置 ----------")
-        lines.append("; [TODO] 请根据实际标定结果修改以下工具/工件坐标")
-        lines.append("; Tool[0]: 涂胶工具坐标系")
-        lines.append("; Wobj[0]: 工件坐标系")
-        lines.append("")
-        lines.append(";---------- IO定义 ----------")
-        lines.append("; [TODO] 请根据实际接线配置胶阀IO")
-        lines.append("; DO[1] = 胶阀出胶控制")
-        lines.append("; DO[2] = 胶阀回吸控制（如有）")
-        lines.append("")
-        lines.append(";---------- 主程序 ----------")
-        lines.append("PROGRAM Main()")
-        lines.append("")
-        lines.append("    ;--- 初始化 ---")
-        lines.append("    DO[1] = OFF    ; 关闭胶阀")
-        lines.append("    DO[2] = OFF    ; 关闭回吸")
-        lines.append("")
-        point_idx = 1
+
+        pt_iter = iter(points)
         prev_action = None
         for pt in path:
-            # comment 不带前导 ";" —— Movl 行末尾已有分号作为注释定界符
-            cmt = f"  {pt.comment}" if pt.comment else ""
+            if pt.action == "dwell":
+                continue  # 预压延时已合并到开胶处
+            _, name, _, _, _ = next(pt_iter)
+            cmt = f"#{pt.comment}" if pt.comment else ""
             if pt.action == "move":
-                lines.append(f"    Movl P{point_idx},V[100],Fine,Tool[0],Wobj[0];{cmt}")
-                point_idx += 1
+                lines.append(f"    Movl {name},{self.SPEED_FAST},Z[0],{self.TOOL},{self.WOBJ};{cmt}")
+            elif pt.action == "approach":
+                lines.append(f"    Movl {name},{self.SPEED_SLOW},Fine,{self.TOOL},{self.WOBJ};{cmt}")
             elif pt.action == "coating":
                 if prev_action != "coating":
-                    lines.append(f"    DO[1] = ON     ; 打开胶阀出胶")
-                    lines.append(f"    DELAY {self.p.pre_dwell}    ; 预压延时")
-                lines.append(f"    Movl P{point_idx},V[v_coating_speed],Fine,Tool[0],Wobj[0];{cmt}")
-                point_idx += 1
-            elif pt.action == "approach":
-                lines.append(f"    Movl P{point_idx},V[50],Fine,Tool[0],Wobj[0];{cmt}")
-                point_idx += 1
+                    lines.append(f"    #打开胶阀")
+                    lines.append(f"    Set {self.VALVE_SIGNAL},ON;")
+                    lines.append(f"    Delay T[{p.pre_dwell:g}];#预压延时")
+                lines.append(f"    Movl {name},{self._fmt_speed(p.coating_speed)},Fine,{self.TOOL},{self.WOBJ};{cmt}")
             elif pt.action == "retract":
-                lines.append(f"    DO[1] = OFF    ; 关闭胶阀")
-                lines.append(f"    DELAY {self.p.post_dwell}    ; 收胶延时")
-                lines.append(f"    Movl P{point_idx},V[50],Fine,Tool[0],Wobj[0];{cmt}")
-                point_idx += 1
-            elif pt.action == "dwell":
-                lines.append(f"    DELAY {pt.dwell_time}    ; {pt.comment}")
+                if prev_action != "retract":
+                    lines.append(f"    #关闭胶阀")
+                    lines.append(f"    Set {self.VALVE_SIGNAL},OFF;")
+                    lines.append(f"    Delay T[{p.post_dwell:g}];#收胶延时")
+                lines.append(f"    Movl {name},{self.SPEED_SLOW},Fine,{self.TOOL},{self.WOBJ};{cmt}")
             prev_action = pt.action
+
         lines.append("")
-        lines.append("    ;--- 程序结束 ---")
-        lines.append("    DO[1] = OFF    ; 确保胶阀关闭")
-        lines.append("    DO[2] = OFF    ; 确保回吸关闭")
-        lines.append("    Movl P_Home,V[100],Fine,Tool[0],Wobj[0]    ; 回到Home点")
-        lines.append("    END")
-        lines.append("")
-        lines.append("END_PROGRAM")
-        lines.append("")
-        lines.append(";========================================")
-        lines.append("; 点位数据定义区（供参考）")
-        lines.append(";========================================")
-        lines.append("; [TODO] 以下为程序中使用的点位，请在示教器中精确标定")
-        lines.append("; P_Home = 机械臂Home点（请示教确定）")
-        point_idx = 1
-        for pt in path:
-            if pt.action in ["move", "approach", "coating", "retract"]:
-                lines.append(f"; P{point_idx} = ({pt.x:.2f}, {pt.y:.2f}, {pt.z:.2f}, 0.00, 0.00, 0.00)")
-                point_idx += 1
-        lines.append("")
-        lines.append(";========================================")
-        lines.append("; 程序生成完毕 — By 王瑞祥")
-        lines.append(";========================================")
+        lines.append("    #程序结束 - 确保胶阀关闭")
+        lines.append(f"    Set {self.VALVE_SIGNAL},OFF;")
+        lines.append("    #如需回原点, 取消下行注释")
+        lines.append(f"    #Movj P_Home,V[100],Z[0],{self.TOOL},{self.WOBJ};")
+        lines.append("    #复位Busy信号")
+        lines.append("    Set ro_Busy,OFF;")
+        lines.append("    #置位机器人完成程序号")
+        lines.append(f"    ro_SubDoneNumber={self.SUBPROGRAM_NUM};")
+        lines.append("EndFunc;")
         return "\n".join(lines)
+
+    @staticmethod
+    def _sub_name() -> str:
+        return f"Sub{InovanceProgramGenerator.SUBPROGRAM_NUM}_Coating"
 
 
 # ==================== 自定义 Tkinter 组件 ====================
@@ -2160,14 +2197,15 @@ class CoatingPathGeneratorApp:
             prog_gen = InovanceProgramGenerator(params)
             program = prog_gen.generate(self.current_path)
 
-            default_name = f"coating_{params.path_pattern.value}_{params.avoid_strategy.value}.txt"
+            default_name = InovanceProgramGenerator.SUBPROGRAM_FILE
             file_path = filedialog.asksaveasfilename(
-                title="保存程序", defaultextension=".txt",
+                title="保存程序", defaultextension=".pro",
                 initialfile=default_name,
-                filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")]
+                filetypes=[("汇川机器人程序 (*.pro)", "*.pro"), ("所有文件", "*.*")]
             )
             if file_path:
-                with open(file_path, "w", encoding="utf-8") as f:
+                # 与示教器导出的 .pro 一致：UTF-8 无 BOM + CRLF 换行
+                with open(file_path, "w", encoding="utf-8", newline="\r\n") as f:
                     f.write(program)
 
                 coating_len = sum(

@@ -246,6 +246,12 @@ v2.0 起主程序已完整移植到 Tkinter，旧版仅作参考保留。
 
 ---
 
+## 相关文章
+
+- CSDN 博客：<https://blog.csdn.net/ruierx>
+
+---
+
 ## License
 
 [MIT](LICENSE) © 2026 王瑞祥 (RayWang1996)
